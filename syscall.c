@@ -714,30 +714,32 @@ void syscall_copy_user_files(process_t *parent, process_t *child) {
     src = open_files[parent->slot];
     dst = open_files[child->slot];
 
-    for (int i = 0; i < MAX_OPEN_FILES; i++) {
-        fd_operation_begin(&src[i]);
-        copy_fd_entry(&dst[i], &src[i]);
-        fd_operation_end(&src[i]);
-    }
-
-    /* Fork snapshots each standard stream after any active file I/O commits.
+    /* Fork snapshots the whole descriptor table at one instant. Acquire every
+     * source gate in the documented lock order (standard streams 0/1 before
+     * indexed descriptors, indexed descriptors ascending) before copying
+     * anything, so a sibling thread cannot change the table between copies and
+     * leave the child a combination that never existed in the parent.
      * The child is unpublished and keeps independent offsets, as before.
      * Only payload/references are copied, never either process's gate state. */
     operation_begin(&stdio_busy[parent->slot][0]);
+    operation_begin(&stdio_busy[parent->slot][1]);
+    for (int i = 0; i < MAX_OPEN_FILES; i++) fd_operation_begin(&src[i]);
+    for (int i = 0; i < MAX_OPEN_FILES; i++) copy_fd_entry(&dst[i], &src[i]);
+
     child->stdin_node = parent->stdin_node;
     child->stdin_offset = parent->stdin_offset;
     if (child->stdin_node) open_fs(child->stdin_node);
     child->stdin_pipe = parent->stdin_pipe;
     if (child->stdin_pipe) pipe_ref_read(child->stdin_pipe);
-    operation_end(&stdio_busy[parent->slot][0]);
-
-    operation_begin(&stdio_busy[parent->slot][1]);
     child->stdout_node = parent->stdout_node;
     child->stdout_offset = parent->stdout_offset;
     if (child->stdout_node) open_fs(child->stdout_node);
     child->stdout_pipe = parent->stdout_pipe;
     if (child->stdout_pipe) pipe_ref_write(child->stdout_pipe);
+
+    for (int i = MAX_OPEN_FILES - 1; i >= 0; i--) fd_operation_end(&src[i]);
     operation_end(&stdio_busy[parent->slot][1]);
+    operation_end(&stdio_busy[parent->slot][0]);
 }
 
 /* Grow or query the current process's heap (Unix sbrk semantics):

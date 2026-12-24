@@ -1626,10 +1626,15 @@ static void test_two_threads_only_the_last_finishes(void) {
 /* Each join owns its escape target so a regression becomes a named failure,
  * even when the worker would stay parked waiting for itself forever. */
 static int run_join(int32_t *result) {
-    int escaped = setjmp(g_exit_jmp);
-
-    if (escaped == 0) *result = process_thread_join();
-    return escaped;
+    switch (setjmp(g_exit_jmp)) {
+    case 0:
+        *result = process_thread_join();
+        return 0;
+    case 1:
+        return 1;
+    default:
+        return 2;
+    }
 }
 
 static void test_join_requires_a_process(void) {
@@ -1777,7 +1782,6 @@ static void test_join_remains_killable(void) {
 
 static void test_multiple_kill_requests_are_independent(void) {
     process_t *first, *second;
-    int escaped;
 
     TEST("multiple kill requests retain each target");
     reset_world();
@@ -1794,35 +1798,43 @@ static void test_multiple_kill_requests_are_independent(void) {
     /* The second request must not overwrite the first. Each marked runnable
      * task should leave when the timer checks that task. */
     g_current_task = first->task;
-    escaped = setjmp(g_exit_jmp);
-    if (escaped == 0) {
+    switch (setjmp(g_exit_jmp)) {
+    case 0:
         process_check_kill();
         CHECK(0);  /* a marked current task must not return */
-    } else {
-        CHECK_EQ(escaped, 1);
+        break;
+    case 1:
         CHECK_EQ(g_task_exit_status, TASK_KILL_STATUS);
+        break;
+    default:
+        CHECK(0);  /* only a task exit may escape here */
+        break;
     }
 
     g_current_task = second->task;
-    escaped = setjmp(g_exit_jmp);
-    if (escaped == 0) {
+    switch (setjmp(g_exit_jmp)) {
+    case 0:
         process_check_kill();
         CHECK(0);
-    } else {
-        CHECK_EQ(escaped, 1);
+        break;
+    case 1:
         CHECK_EQ(g_task_exit_status, TASK_KILL_STATUS);
+        break;
+    default:
+        CHECK(0);
+        break;
     }
 }
 
 int main(void) {
-    int escaped = setjmp(g_exit_jmp);
-
-    if (escaped == 2) {
+    switch (setjmp(g_exit_jmp)) {
+    case 0:
+        break;
+    case 2:
         printf("  FAIL a wait parked %d times with nothing to wake it: "
                "this would hang the kernel\n", g_stuck_blocks);
         return 1;
-    }
-    if (escaped != 0) {
+    default:
         printf("  FAIL unexpected task_exit escaped a test\n");
         return 1;
     }

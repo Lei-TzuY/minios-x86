@@ -599,6 +599,24 @@ static void fork_streams(int id) {
     syscall_copy_user_files(&procs[0], &procs[1]);
     workers[id].result = 0;
 }
+static void test_fork_snapshot_waits_for_every_gate(void) {
+    TEST("fork copies no descriptor until it owns every descriptor gate");
+    fresh();
+    first(write_b, 1);           /* worker 0 owns fd_b's gate inside device I/O */
+    start(1, fork_streams);      /* fork must wait for fd_b before copying fd_a */
+    stopped(1);
+    CHECK(workers[1].blocked);
+    controller_process = 1;
+    CHECK(sys_fstat(fd_a, buffer(2)) < 0);
+    controller_process = 0;
+    finish(2);
+    controller_process = 1;
+    CHECK_EQ(sys_fstat(fd_a, buffer(2)), 0);
+    CHECK_EQ(sys_fstat(fd_b, buffer(2)), 0);
+    close_streams(&procs[1]);
+    syscall_close_user_files(&procs[1]);
+    controller_process = 0;
+}
 static void test_stdio_offsets(void) {
     for (int reverse = 0; reverse < 2; reverse++) {
         TEST("stdout writes commit consecutive records in either worker order");
@@ -1063,7 +1081,7 @@ int main(int argc, char **argv) {
         {"reservation", test_reserved_destination}, {"lookup", test_queued_lookup},
         {"errors", test_wakes_and_errors}, {"independent", test_independent_operations},
         {"stdio-offsets", test_stdio_offsets}, {"stdio-pio", test_stdio_pio},
-        {"stdio-replacement", test_stdio_replacement}, {"stdio-fork", test_stdio_fork},
+        {"stdio-replacement", test_stdio_replacement}, {"stdio-fork", test_stdio_fork}, {"fork-snapshot", test_fork_snapshot_waits_for_every_gate},
         {"stdio-waits", test_stdio_waits}, {"stdio-lookup", test_stdio_lookup},
         {"stdio-devices", test_stdio_devices},
         {"buffer-lifetime", test_file_buffer_lifetime},
