@@ -714,17 +714,63 @@ void syscall_copy_user_files(process_t *parent, process_t *child) {
     src = open_files[parent->slot];
     dst = open_files[child->slot];
 
-    /* Fork snapshots the whole descriptor table at one instant. Acquire every
-     * source gate in the documented lock order (standard streams 0/1 before
-     * indexed descriptors, indexed descriptors ascending) before copying
+    /* Fork snapshots the whole descriptor table at one instant. It owns the
+     * gate of every OPEN source descriptor (standard streams 0/1 first, then
+     * indexed descriptors ascending, the documented lock order) before copying
      * anything, so a sibling thread cannot change the table between copies and
      * leave the child a combination that never existed in the parent.
+     *
+     * Free slots are never held while fork waits: dup/open skip a slot whose
+     * gate is busy, so holding a free slot would hand a sibling a higher
+     * descriptor than the lowest free one, or report exhaustion. A slot that
+     * was filled while fork waited is taken afterwards only if it is idle
+     * (no wait, so the lock order is never inverted); if it is busy, fork
+     * releases its indexed gates, waits for that slot, and starts over.
+     * Nothing between the final pass and the copy can sleep before the table
+     * is fixed, and only held slots are copied, so free slots that change
+     * during reference counting are not part of the snapshot.
      * The child is unpublished and keeps independent offsets, as before.
      * Only payload/references are copied, never either process's gate state. */
+    uint8_t held[MAX_OPEN_FILES];
     operation_begin(&stdio_busy[parent->slot][0]);
     operation_begin(&stdio_busy[parent->slot][1]);
-    for (int i = 0; i < MAX_OPEN_FILES; i++) fd_operation_begin(&src[i]);
-    for (int i = 0; i < MAX_OPEN_FILES; i++) copy_fd_entry(&dst[i], &src[i]);
+    for (;;) {
+        int busy_slot = -1;
+        for (int i = 0; i < MAX_OPEN_FILES; i++) {
+            held[i] = 0;
+            if (src[i].kind == OF_NONE) continue;
+            fd_operation_begin(&src[i]);
+            if (src[i].kind == OF_NONE) {
+                fd_operation_end(&src[i]);  /* closed while we waited */
+                continue;
+            }
+            held[i] = 1;
+        }
+        for (int i = 0; i < MAX_OPEN_FILES; i++) {
+            if (held[i] || src[i].kind == OF_NONE) continue;
+            if (src[i].busy) {
+                busy_slot = i;
+                break;
+            }
+            fd_operation_begin(&src[i]);    /* idle: acquired without waiting */
+            held[i] = 1;
+        }
+        if (busy_slot < 0) break;
+        for (int i = MAX_OPEN_FILES - 1; i >= 0; i--)
+            if (held[i]) fd_operation_end(&src[i]);
+        fd_operation_begin(&src[busy_slot]);  /* wait holding no indexed gate */
+        fd_operation_end(&src[busy_slot]);
+    }
+    for (int i = 0; i < MAX_OPEN_FILES; i++) {
+        if (held[i]) {
+            copy_fd_entry(&dst[i], &src[i]);
+        } else {
+            dst[i].kind = OF_NONE;
+            dst[i].node = NULL;
+            dst[i].offset = 0;
+            dst[i].pipe = NULL;
+        }
+    }
 
     child->stdin_node = parent->stdin_node;
     child->stdin_offset = parent->stdin_offset;
@@ -737,7 +783,8 @@ void syscall_copy_user_files(process_t *parent, process_t *child) {
     child->stdout_pipe = parent->stdout_pipe;
     if (child->stdout_pipe) pipe_ref_write(child->stdout_pipe);
 
-    for (int i = MAX_OPEN_FILES - 1; i >= 0; i--) fd_operation_end(&src[i]);
+    for (int i = MAX_OPEN_FILES - 1; i >= 0; i--)
+        if (held[i]) fd_operation_end(&src[i]);
     operation_end(&stdio_busy[parent->slot][1]);
     operation_end(&stdio_busy[parent->slot][0]);
 }

@@ -617,6 +617,27 @@ static void test_fork_snapshot_waits_for_every_gate(void) {
     syscall_close_user_files(&procs[1]);
     controller_process = 0;
 }
+static void test_fork_wait_keeps_lowest_free_descriptor(void) {
+    TEST("waiting fork holds no free slot: dup still returns the lowest free fd");
+    fresh();
+    int fd_c = sys_open(path("/disk/guard"));
+    CHECK_EQ(fd_c, 5);
+    CHECK_EQ(sys_close(fd_a), 0);   /* fd 3 free, fd 4 open, fd 5 open */
+    first(write_b, 1);              /* worker 0 owns fd 4's gate inside device I/O */
+    start(1, fork_streams);         /* fork waits on fd 4 */
+    stopped(1);
+    CHECK(workers[1].blocked);
+    CHECK_EQ(sys_dup(fd_c), 3);     /* fd 3 stayed free throughout */
+    finish(2);
+    controller_process = 1;         /* the snapshot includes the new fd 3 */
+    CHECK_EQ(sys_fstat(3, buffer(2)), 0);
+    CHECK_EQ(sys_fstat(fd_b, buffer(2)), 0);
+    CHECK_EQ(sys_fstat(fd_c, buffer(2)), 0);
+    CHECK(sys_fstat(6, buffer(2)) < 0);
+    close_streams(&procs[1]);
+    syscall_close_user_files(&procs[1]);
+    controller_process = 0;
+}
 static void test_stdio_offsets(void) {
     for (int reverse = 0; reverse < 2; reverse++) {
         TEST("stdout writes commit consecutive records in either worker order");
@@ -1081,7 +1102,7 @@ int main(int argc, char **argv) {
         {"reservation", test_reserved_destination}, {"lookup", test_queued_lookup},
         {"errors", test_wakes_and_errors}, {"independent", test_independent_operations},
         {"stdio-offsets", test_stdio_offsets}, {"stdio-pio", test_stdio_pio},
-        {"stdio-replacement", test_stdio_replacement}, {"stdio-fork", test_stdio_fork}, {"fork-snapshot", test_fork_snapshot_waits_for_every_gate},
+        {"stdio-replacement", test_stdio_replacement}, {"stdio-fork", test_stdio_fork}, {"fork-snapshot", test_fork_snapshot_waits_for_every_gate}, {"fork-lowest-fd", test_fork_wait_keeps_lowest_free_descriptor},
         {"stdio-waits", test_stdio_waits}, {"stdio-lookup", test_stdio_lookup},
         {"stdio-devices", test_stdio_devices},
         {"buffer-lifetime", test_file_buffer_lifetime},
